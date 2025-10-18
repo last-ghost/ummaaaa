@@ -1,0 +1,147 @@
+name: Android CI Build
+
+on:
+  push:
+    branches:
+      - migrate-to-react-native
+  pull_request:
+    branches:
+      - migrate-to-react-native
+
+jobs:
+  build_android:
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: ⬇️ Checkout Repository
+        uses: actions/checkout@v4
+      
+      # -----------------------------------------------------------
+      # 1. SETUP NODE & JS DEPENDENCIES (MUST BE FIRST IN RN PROJECTS)
+      # -----------------------------------------------------------
+      - name: 🔧 Setup Node.js (with Caching)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          # CRITICAL OPTIMIZATION: Cache node_modules based on yarn.lock
+          cache: 'yarn' 
+      
+      - name: 📥 Install React Native Dependencies
+        # This installs all JS dependencies, including any native modules needed for Android
+        run: yarn install
+
+      - name: 🔄 Upgrade Expo Dependencies
+        # Upgrades Expo to fix plugin deprecations (e.g., kotlinOptions warnings)
+        run: yarn upgrade
+      # -----------------------------------------------------------
+      # 2. SETUP JAVA & GRADLE WRAPPER
+      # -----------------------------------------------------------
+      - name: ☕ Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'          
+          java-version: '17'  # Stable LTS for Android
+          cache: 'gradle'     
+      
+      - name: 🔐 Grant Execute Permission to gradlew
+        # Fixes the "/bin/sh: 1: ./gradlew: Permission denied" error.
+        run: chmod +x android/gradlew
+        
+      - name: 📥 Install Gradle Wrapper Dependencies
+        # This installs all JS dependencies, including any native modules needed for Android
+        run: gradle wrapper --gradle-version 9.0.0
+        working-directory: android
+      
+      - name: 🔄 Set Gradle Wrapper Version to 9.0.0
+        # Reverted from 9.0.0 (invalid) to 8.10 (latest stable). Adjust if needed.
+        run: ./gradlew wrapper --gradle-version 9.0.0
+        working-directory: android
+      
+      # -----------------------------------------------------------
+      # 3. ANDROID SDK, NDK & CUSTOM LIBRARIES (OPENCV)
+      # -----------------------------------------------------------
+      - name: ⚙️ Set up Android SDK, NDK, and Build Tools
+        uses: android-actions/setup-android@v3
+        with:
+         packages: platforms;android-36 build-tools;36.0.0 ndk;23.1.7779620 cmake;3.22.1
+      
+      - name: 🔍 Verify SDK and Version Catalogs
+        # Logs SDK paths and checks libs.versions.toml for issues
+        run: |
+          echo "ANDROID_HOME: $ANDROID_HOME"
+          echo "ANDROID_NDK_HOME: $ANDROID_NDK_HOME"
+          cat android/gradle/libs.versions.toml | grep -E "(compileSdk|buildTools|targetSdk)" || echo "Version catalog check"      
+      
+      # --- OpenCV Setup ---
+      - name: 📂 Create 'opencv' directory
+        run: mkdir -p android/opencv
+        
+      - name: ⬇️ Download and Extract OpenCV Android SDK (v4.12.0)
+        run: |
+          OPENCV_VERSION=4.12.0
+          OPENCV_FILENAME=opencv-${OPENCV_VERSION}-android-sdk.zip
+          OPENCV_URL=https://github.com/opencv/opencv/releases/download/${OPENCV_VERSION}/${OPENCV_FILENAME}
+          
+          echo "Downloading OpenCV SDK from ${OPENCV_URL}"
+          # Download and Extract (with error checking)
+          if ! curl -L ${OPENCV_URL} -o ${OPENCV_FILENAME}; then
+            echo "Error: Failed to download OpenCV SDK"
+            exit 1
+          fi
+          unzip -qq ${OPENCV_FILENAME} -d .
+          
+          # Copy SDK files to the required location (/android/opencv)
+          cp -r OpenCV-android-sdk/sdk/* android/opencv/
+          
+          # Clean up
+          rm -rf ${OPENCV_FILENAME} OpenCV-android-sdk
+      
+      - name: 🔑 Configure Keystore (Non-Interactive Debug Signing)
+        # Fixes the interactive prompt issue by piping required answers to keytool.
+        run: |
+          # Pass answers to keytool prompts
+          echo -e "Android Debug\nAndroid\nAndroid\nMountain View\nCalifornia\nUS\nyes" | keytool -genkey -v \
+            -keystore debug.keystore \
+            -storepass android \
+            -alias androiddebugkey \
+            -keypass android \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000
+            
+          mkdir -p android/app
+          mv debug.keystore android/app/
+      
+      # -----------------------------------------------------------
+      # 4. FINAL BUILD & ARTIFACT UPLOAD
+      # -----------------------------------------------------------
+      - name: 🏗️ Build Android APK
+        # Assumes 'yarn build:release:clean' is defined as "cd android && ./gradlew clean assembleRelease" in package.json
+        # If not defined, replace with: run: cd android && ./gradlew clean assembleRelease
+        run: yarn build:release:clean --warning-mode none
+        
+      - name: 📂 Find and rename APK file
+        run: |
+          APK_PATH=$(find android/app/build/outputs/apk/ -name "app-release.apk" -print -quit)
+          # Fallback to general APK name if release one isn't found
+          if [ -z "$APK_PATH" ]; then
+            APK_PATH=$(find android/app/build/outputs/apk/ -name "*.apk" -print -quit)
+          fi
+          
+          if [ -n "$APK_PATH" ]; then
+            mv "$APK_PATH" app-output-RN-OpenCV.apk
+            echo "Renamed APK: $APK_PATH -> app-output-RN-OpenCV.apk"
+          else
+            echo "Error: Could not find any APK file to rename."
+            exit 1
+          fi
+      
+      - name: 📦 Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-build
+          path: app-output-RN-OpenCV.apk
+          retention-days: 7
+      
+      - name: ✅ Build Complete
+        run: echo "Android APK build finished successfully."
